@@ -1,6 +1,7 @@
+import json
 import re
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 import asyncpg
@@ -36,12 +37,45 @@ ROLE_LABELS = {
 }
 
 
-def _parse_grade(class_doc: dict[str, Any]) -> int:
-    raw = str(class_doc.get("map_id") or class_doc.get("name") or "")
+def _string_id(value: Any, fallback: str | None = None) -> str:
+    raw = value if value not in (None, "") else fallback
+    if raw in (None, ""):
+        raise ValueError("Missing required id")
+    return str(raw)[:100]
+
+
+def _doc_business_id(doc: dict[str, Any], field: str) -> str:
+    return _string_id(doc.get(field) or doc.get("map_id"))
+
+
+def _class_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "class_id")
+
+
+def _subject_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "subject_id")
+
+
+def _topic_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "topic_id")
+
+
+def _concept_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "concept_id")
+
+
+def _document_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "document_id")
+
+
+def _user_id(doc: dict[str, Any]) -> str:
+    return _doc_business_id(doc, "user_id")
+
+
+def _parse_grade(class_doc: dict[str, Any]) -> int | None:
+    raw = str(class_doc.get("grade") or class_doc.get("map_id") or class_doc.get("name") or "")
     match = re.search(r"\d+", raw)
-    if not match:
-        raise ValueError(f"Cannot parse class grade from {raw!r}")
-    return int(match.group())
+    return int(match.group()) if match else None
 
 
 def _to_date(value: Any) -> date | None:
@@ -57,26 +91,6 @@ def _to_date(value: Any) -> date | None:
         return None
 
 
-def _mongo_id(doc: dict[str, Any]) -> str | None:
-    """Return MongoDB ObjectId string.
-
-    Repositories serialize MongoDB `_id` into `id`, so this helper checks both.
-    This is NOT `map_id`.
-    """
-    if doc.get("id"):
-        return str(doc["id"])
-    if doc.get("_id"):
-        return str(doc["_id"])
-    return None
-
-
-def _require_mongo_id(doc: dict[str, Any], entity_name: str) -> str:
-    mongo_id = _mongo_id(doc)
-    if not mongo_id:
-        raise ValueError(f"{entity_name} missing MongoDB _id/id; cannot sync to PostgreSQL.mongo_id")
-    return mongo_id
-
-
 def _slugify(value: str) -> str:
     value = unicodedata.normalize("NFKD", value)
     value = value.encode("ascii", "ignore").decode("ascii")
@@ -85,35 +99,60 @@ def _slugify(value: str) -> str:
     return value.strip("-") or "keyword"
 
 
-def _split_keywords(keysearch: str | None) -> list[dict[str, str]]:
-    """Split document.keysearch into Neo4j Keyword nodes.
+def _keyword_id(keyword_name: str) -> str:
+    return f"KW_{_slugify(keyword_name)}"[:100]
 
-    Preferred input format: "lọc nước, hấp phụ, than hoạt tính".
-    Semicolon and newline are also accepted as separators.
-    """
+
+def _split_keywords(keysearch: str | None) -> list[dict[str, Any]]:
     if not keysearch:
         return []
     normalized = re.sub(r"[;\n]+", ",", str(keysearch))
     seen: set[str] = set()
-    keywords: list[dict[str, str]] = []
+    keywords: list[dict[str, Any]] = []
     for raw in normalized.split(","):
         name = raw.strip()
         if not name:
             continue
-        slug = _slugify(name)
-        if slug in seen:
+        kid = _keyword_id(name)
+        if kid in seen:
             continue
-        seen.add(slug)
-        keywords.append({"keyword_name": name, "keyword_slug": slug})
+        seen.add(kid)
+        keywords.append(
+            {
+                "keyword_id": kid,
+                "keyword_name": name,
+                "normalized_name": _slugify(name),
+                "aliases": [],
+            }
+        )
     return keywords
+
+
+def _jsonb(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _storage_object_key(document_doc: dict[str, Any]) -> str | None:
+    storage = document_doc.get("storage") or {}
+    return storage.get("objectKey") or document_doc.get("filePath")
+
+
+def _metadata_id(document_doc: dict[str, Any]) -> str:
+    return str(document_doc.get("metadata_id") or f"META_{_document_id(document_doc)}")[:255]
+
+
+def _content_preview(document_doc: dict[str, Any]) -> str | None:
+    content = document_doc.get("content") or {}
+    return document_doc.get("content_preview") or content.get("summary") or document_doc.get("description")
 
 
 class SyncService:
     """Sync MongoDB metadata to PostgreSQL and Neo4j.
 
-    MongoDB remains the source of truth for full metadata and Google Drive logical objectKey.
-    PostgreSQL receives relational rows and stores MongoDB ObjectId in `mongo_id`.
-    Neo4j receives light graph nodes using only PostgreSQL primary keys as `pg_id` and display fields. MongoDB ObjectId is not stored in Neo4j. Document.keysearch is not stored as a Document property; it is split into Keyword nodes.
+    Target schema follows the provided migration files:
+    - PostgreSQL IDs are VARCHAR(100), using the app's map_id as the business ID.
+    - MongoDB remains the source of truth.
+    - Neo4j receives Subject/Topic/Concept/Document/Keyword/TopicBag/TypeDoc nodes.
     """
 
     def __init__(self) -> None:
@@ -125,6 +164,7 @@ class SyncService:
         self.users = UserRepository()
 
     async def ensure_targets_ready(self) -> None:
+        await ensure_database_ready()
         await ensure_postgres_ready()
         await ensure_neo4j_ready()
 
@@ -138,54 +178,53 @@ class SyncService:
         await ensure_database_ready()
         db = get_database()
         collections = set(await db.list_collection_names())
-        required = {"classes", "subjects", "topics", "concepts", "documents", "users"}
+        required = {
+            "classes",
+            "subjects",
+            "topics",
+            "concepts",
+            "documents",
+            "users",
+            "roles",
+            "typedocs",
+            "keywords",
+            "document_keywords",
+            "topic_bags",
+            "document_metadata",
+            "class_subjects",
+            "doc_concepts",
+            "doc_types",
+            "logs",
+        }
         missing_collections = sorted(required - collections)
-
         counts = {name: await db[name].count_documents({}) for name in sorted(required & collections)}
         issues: list[str] = []
 
-        async for class_doc in db.classes.find({}):
-            if not class_doc.get("_id"):
-                issues.append(f"Class {class_doc.get('map_id')} thiếu MongoDB _id")
-
         async for subject in db.subjects.find({}):
-            if not subject.get("_id"):
-                issues.append(f"Subject {subject.get('map_id')} thiếu MongoDB _id")
-            if not subject.get("classMapId"):
-                issues.append(f"Subject {subject.get('map_id')} thiếu classMapId")
-            elif not await db.classes.find_one({"map_id": subject["classMapId"]}):
-                issues.append(f"Subject {subject.get('map_id')} tham chiếu classMapId không tồn tại: {subject['classMapId']}")
+            if not (subject.get("map_id") or subject.get("subject_id")):
+                issues.append("Subject thiếu map_id/subject_id")
+            if not (subject.get("classMapId") or subject.get("class_id")):
+                issues.append(f"Subject {subject.get('map_id')} thiếu classMapId/class_id")
 
         async for topic in db.topics.find({}):
-            if not topic.get("_id"):
-                issues.append(f"Topic {topic.get('map_id')} thiếu MongoDB _id")
-            if not topic.get("subjectMapId"):
-                issues.append(f"Topic {topic.get('map_id')} thiếu subjectMapId")
-            elif not await db.subjects.find_one({"map_id": topic["subjectMapId"]}):
-                issues.append(f"Topic {topic.get('map_id')} tham chiếu subjectMapId không tồn tại: {topic['subjectMapId']}")
+            if not (topic.get("map_id") or topic.get("topic_id")):
+                issues.append("Topic thiếu map_id/topic_id")
+            if not (topic.get("subjectMapId") or topic.get("subject_id")):
+                issues.append(f"Topic {topic.get('map_id')} thiếu subjectMapId/subject_id")
 
         async for concept in db.concepts.find({}):
-            if not concept.get("_id"):
-                issues.append(f"Concept {concept.get('map_id')} thiếu MongoDB _id")
-            if not concept.get("topicMapId"):
-                issues.append(f"Concept {concept.get('map_id')} thiếu topicMapId")
-            elif not await db.topics.find_one({"map_id": concept["topicMapId"]}):
-                issues.append(f"Concept {concept.get('map_id')} tham chiếu topicMapId không tồn tại: {concept['topicMapId']}")
+            if not (concept.get("map_id") or concept.get("concept_id")):
+                issues.append("Concept thiếu map_id/concept_id")
+            if not (concept.get("topicMapId") or concept.get("topic_id")):
+                issues.append(f"Concept {concept.get('map_id')} thiếu topicMapId/topic_id")
 
         async for document in db.documents.find({}):
-            if not document.get("_id"):
-                issues.append(f"Document {document.get('map_id')} thiếu MongoDB _id")
+            if not (document.get("map_id") or document.get("document_id")):
+                issues.append("Document thiếu map_id/document_id")
             if not document.get("conceptMapId"):
                 issues.append(f"Document {document.get('map_id')} thiếu conceptMapId")
-            elif not await db.concepts.find_one({"map_id": document["conceptMapId"]}):
-                issues.append(f"Document {document.get('map_id')} tham chiếu conceptMapId không tồn tại: {document['conceptMapId']}")
-            storage = document.get("storage") or {}
-            if not storage.get("objectKey"):
-                issues.append(f"Document {document.get('map_id')} thiếu storage.objectKey trong MongoDB")
-
-        async for user in db.users.find({}):
-            if not user.get("_id"):
-                issues.append(f"User {user.get('map_id')} thiếu MongoDB _id")
+            if not _storage_object_key(document):
+                issues.append(f"Document {document.get('map_id')} thiếu file_path/storage.objectKey")
 
         return {
             "ok": not missing_collections and not issues,
@@ -193,381 +232,545 @@ class SyncService:
             "missingCollections": missing_collections,
             "counts": counts,
             "issues": issues,
-            "note": (
-                "MongoDB đủ cho PostgreSQL/Neo4j nếu chain classMapId -> subjectMapId -> "
-                "topicMapId -> conceptMapId tồn tại. PostgreSQL.mongo_id lấy MongoDB ObjectId, "
-                "không lấy map_id. Document file path chỉ nằm trong MongoDB storage.objectKey."
-            ),
+            "note": "Startup now auto-creates Mongo collections, PostgreSQL tables and Neo4j constraints.",
         }
+
+    # ---------- Mongo auxiliary upserts ----------
+
+    async def _mongo_upsert_aux(self, collection_name: str, key: dict[str, Any], data: dict[str, Any]) -> None:
+        db = get_database()
+        now = datetime.now(timezone.utc)
+        payload = {**key, **data, "updatedAt": now}
+        await db[collection_name].update_one(
+            key,
+            {"$set": payload, "$setOnInsert": {"createdAt": now}},
+            upsert=True,
+        )
+
+    async def _mongo_upsert_document_metadata(self, document_doc: dict[str, Any]) -> str:
+        document_id = _document_id(document_doc)
+        metadata_id = _metadata_id(document_doc)
+        await self._mongo_upsert_aux(
+            "document_metadata",
+            {"document_id": document_id},
+            {
+                "metadata_id": metadata_id,
+                "metadata": document_doc.get("metadata") or {},
+            },
+        )
+        return metadata_id
 
     # ---------- PostgreSQL upsert helpers ----------
 
     async def _pg_upsert_class(self, conn: asyncpg.Connection, class_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(class_doc, "Class")
-        grade = _parse_grade(class_doc)
-        existing = await conn.fetchrow("SELECT * FROM class WHERE mongo_id = $1", mongo_id)
-        if existing:
-            return await conn.fetchrow(
-                """
-                UPDATE class
-                SET grade = $2, name = $3, section = $4, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, grade, class_doc.get("name"), None,
-            )
+        class_id = _class_id(class_doc)
         return await conn.fetchrow(
             """
-            INSERT INTO class (mongo_id, grade, name, section)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (grade, section) DO UPDATE SET
-                mongo_id = EXCLUDED.mongo_id,
-                name = EXCLUDED.name,
+            INSERT INTO CLASS (class_id, grade, section)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (class_id) DO UPDATE SET
+                grade = EXCLUDED.grade,
+                section = EXCLUDED.section,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            mongo_id, grade, class_doc.get("name"), None,
+            class_id,
+            _parse_grade(class_doc),
+            class_doc.get("section") or class_doc.get("name"),
         )
 
     async def _pg_upsert_subject(self, conn: asyncpg.Connection, subject_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(subject_doc, "Subject")
-        class_doc = await self.classes.find_by_map_id(subject_doc["classMapId"])
+        subject_id = _subject_id(subject_doc)
+        class_ref = subject_doc.get("classMapId") or subject_doc.get("class_id")
+        if not class_ref:
+            raise ValueError(f"Subject {subject_id} missing classMapId/class_id")
+        class_doc = await self.classes.find_by_map_id(str(class_ref))
         if not class_doc:
-            raise ValueError(f"Class not found for subject {subject_doc.get('map_id')}")
+            raise ValueError(f"Class not found for subject {subject_id}")
         pg_class = await self._pg_upsert_class(conn, class_doc)
-        existing = await conn.fetchrow("SELECT * FROM subject WHERE mongo_id = $1", mongo_id)
-        if existing:
-            pg_subject = await conn.fetchrow(
-                """
-                UPDATE subject
-                SET name = $2, description = $3, file_path = $4, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, subject_doc.get("name"), subject_doc.get("description"), subject_doc.get("filePath"),
-            )
-        else:
-            pg_subject = await conn.fetchrow(
-                """
-                INSERT INTO subject (mongo_id, name, description, file_path)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (name) DO UPDATE SET
-                    mongo_id = EXCLUDED.mongo_id,
-                    description = EXCLUDED.description,
-                    file_path = EXCLUDED.file_path,
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING *
-                """,
-                mongo_id, subject_doc.get("name"), subject_doc.get("description"), subject_doc.get("filePath"),
-            )
-        await conn.execute(
+        row = await conn.fetchrow(
             """
-            INSERT INTO class_subject (class_id, subject_id)
-            VALUES ($1, $2)
-            ON CONFLICT (class_id, subject_id) DO NOTHING
-            """,
-            pg_class["class_id"], pg_subject["subject_id"],
-        )
-        return pg_subject
-
-    async def _pg_upsert_topic(self, conn: asyncpg.Connection, topic_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(topic_doc, "Topic")
-        subject_doc = await self.subjects.find_by_map_id(topic_doc["subjectMapId"])
-        if not subject_doc:
-            raise ValueError(f"Subject not found for topic {topic_doc.get('map_id')}")
-        pg_subject = await self._pg_upsert_subject(conn, subject_doc)
-        existing = await conn.fetchrow("SELECT * FROM topic WHERE mongo_id = $1", mongo_id)
-        if existing:
-            return await conn.fetchrow(
-                """
-                UPDATE topic
-                SET subject_id = $2, name = $3, description = $4, topic_number = $5,
-                    period_count = $6, file_path = $7, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, pg_subject["subject_id"], topic_doc.get("name"), topic_doc.get("description"),
-                topic_doc.get("topicNumber"), topic_doc.get("periodCount"), topic_doc.get("filePath"),
-            )
-        return await conn.fetchrow(
-            """
-            INSERT INTO topic (mongo_id, subject_id, name, description, topic_number, period_count, file_path)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (subject_id, name) DO UPDATE SET
-                mongo_id = EXCLUDED.mongo_id,
+            INSERT INTO SUBJECT (subject_id, name, description)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (subject_id) DO UPDATE SET
+                name = EXCLUDED.name,
                 description = EXCLUDED.description,
-                topic_number = EXCLUDED.topic_number,
-                period_count = EXCLUDED.period_count,
-                file_path = EXCLUDED.file_path,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            mongo_id, pg_subject["subject_id"], topic_doc.get("name"), topic_doc.get("description"),
-            topic_doc.get("topicNumber"), topic_doc.get("periodCount"), topic_doc.get("filePath"),
+            subject_id,
+            subject_doc.get("name"),
+            subject_doc.get("description"),
+        )
+        await conn.execute(
+            """
+            INSERT INTO CLASS_SUBJECT (class_id, subject_id)
+            VALUES ($1, $2)
+            ON CONFLICT (class_id, subject_id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+            """,
+            pg_class["class_id"],
+            row["subject_id"],
+        )
+        await self._mongo_upsert_aux(
+            "class_subjects",
+            {"class_id": pg_class["class_id"], "subject_id": row["subject_id"]},
+            {},
+        )
+        return row
+
+    async def _pg_upsert_topic(self, conn: asyncpg.Connection, topic_doc: dict[str, Any]) -> asyncpg.Record:
+        topic_id = _topic_id(topic_doc)
+        subject_ref = topic_doc.get("subjectMapId") or topic_doc.get("subject_id")
+        if not subject_ref:
+            raise ValueError(f"Topic {topic_id} missing subjectMapId/subject_id")
+        subject_doc = await self.subjects.find_by_map_id(str(subject_ref))
+        if not subject_doc:
+            raise ValueError(f"Subject not found for topic {topic_id}")
+        pg_subject = await self._pg_upsert_subject(conn, subject_doc)
+        return await conn.fetchrow(
+            """
+            INSERT INTO TOPIC (topic_id, subject_id, name)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (topic_id) DO UPDATE SET
+                subject_id = EXCLUDED.subject_id,
+                name = EXCLUDED.name,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING *
+            """,
+            topic_id,
+            pg_subject["subject_id"],
+            topic_doc.get("name"),
         )
 
     async def _pg_upsert_concept(self, conn: asyncpg.Connection, concept_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(concept_doc, "Concept")
-        topic_doc = await self.topics.find_by_map_id(concept_doc["topicMapId"])
+        concept_id = _concept_id(concept_doc)
+        topic_ref = concept_doc.get("topicMapId") or concept_doc.get("topic_id")
+        if not topic_ref:
+            raise ValueError(f"Concept {concept_id} missing topicMapId/topic_id")
+        topic_doc = await self.topics.find_by_map_id(str(topic_ref))
         if not topic_doc:
-            raise ValueError(f"Topic not found for concept {concept_doc.get('map_id')}")
+            raise ValueError(f"Topic not found for concept {concept_id}")
         pg_topic = await self._pg_upsert_topic(conn, topic_doc)
-        existing = await conn.fetchrow("SELECT * FROM concept WHERE mongo_id = $1", mongo_id)
-        if existing:
-            return await conn.fetchrow(
-                """
-                UPDATE concept
-                SET topic_id = $2, name = $3, definition = $4, concept_number = $5,
-                    file_path = $6, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, pg_topic["topic_id"], concept_doc.get("name"), concept_doc.get("definition"),
-                concept_doc.get("conceptNumber"), concept_doc.get("filePath"),
-            )
         return await conn.fetchrow(
             """
-            INSERT INTO concept (mongo_id, topic_id, name, definition, concept_number, file_path)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (topic_id, name) DO UPDATE SET
-                mongo_id = EXCLUDED.mongo_id,
+            INSERT INTO CONCEPT (concept_id, topic_id, name, definition, file_path)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (concept_id) DO UPDATE SET
+                topic_id = EXCLUDED.topic_id,
+                name = EXCLUDED.name,
                 definition = EXCLUDED.definition,
-                concept_number = EXCLUDED.concept_number,
                 file_path = EXCLUDED.file_path,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            mongo_id, pg_topic["topic_id"], concept_doc.get("name"), concept_doc.get("definition"),
-            concept_doc.get("conceptNumber"), concept_doc.get("filePath"),
+            concept_id,
+            pg_topic["topic_id"],
+            concept_doc.get("name"),
+            concept_doc.get("definition"),
+            concept_doc.get("filePath") or concept_doc.get("file_path"),
         )
 
-    async def _pg_upsert_role(self, conn: asyncpg.Connection, role_value: str | None) -> asyncpg.Record | None:
-        if not role_value:
-            return None
-        code = str(role_value)
-        name = ROLE_LABELS.get(code, code)
-        return await conn.fetchrow(
+    async def _pg_upsert_role(self, conn: asyncpg.Connection, role_value: str | None) -> asyncpg.Record:
+        role_id = _string_id(role_value or "2")
+        name = ROLE_LABELS.get(role_id, role_id)
+        row = await conn.fetchrow(
             """
-            INSERT INTO roles (code, name, description)
+            INSERT INTO ROLES (role_id, name, description)
             VALUES ($1, $2, $3)
-            ON CONFLICT (code) DO UPDATE SET
+            ON CONFLICT (role_id) DO UPDATE SET
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            code, name, "Auto-created from MongoDB users.role field",
+            role_id,
+            name,
+            "Auto-created from MongoDB users.role field",
         )
+        await self._mongo_upsert_aux(
+            "roles",
+            {"role_id": role_id},
+            {"name": name, "description": "Auto-created from MongoDB users.role field"},
+        )
+        return row
 
     async def _pg_upsert_user(self, conn: asyncpg.Connection, user_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(user_doc, "User")
+        user_id = _user_id(user_doc)
         role = await self._pg_upsert_role(conn, user_doc.get("role"))
-        existing = await conn.fetchrow("SELECT * FROM app_user WHERE mongo_id = $1", mongo_id)
-        if existing:
-            return await conn.fetchrow(
-                """
-                UPDATE app_user
-                SET name = $2, email = $3, gender = $4, address = $5, birth_date = $6,
-                    role_id = $7, avatar_image = $8, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, user_doc.get("name"), user_doc.get("email"), user_doc.get("gender"),
-                user_doc.get("address"), _to_date(user_doc.get("birthDate")), role["role_id"] if role else None,
-                user_doc.get("avatarImage"),
-            )
         return await conn.fetchrow(
             """
-            INSERT INTO app_user (mongo_id, name, email, gender, address, birth_date, role_id, avatar_image)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (email) DO UPDATE SET
-                mongo_id = EXCLUDED.mongo_id,
+            INSERT INTO "USER" (user_id, name, birth_date, role_id)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (user_id) DO UPDATE SET
                 name = EXCLUDED.name,
-                gender = EXCLUDED.gender,
-                address = EXCLUDED.address,
                 birth_date = EXCLUDED.birth_date,
                 role_id = EXCLUDED.role_id,
-                avatar_image = EXCLUDED.avatar_image,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            mongo_id, user_doc.get("name"), user_doc.get("email"), user_doc.get("gender"),
-            user_doc.get("address"), _to_date(user_doc.get("birthDate")), role["role_id"] if role else None,
-            user_doc.get("avatarImage"),
+            user_id,
+            user_doc.get("name"),
+            _to_date(user_doc.get("birthDate") or user_doc.get("birth_date")),
+            role["role_id"],
         )
 
     async def _pg_upsert_typedoc(self, conn: asyncpg.Connection, typedocs: str | None) -> asyncpg.Record | None:
         if not typedocs:
             return None
-        code = str(typedocs)
-        name = TYPEDOC_LABELS.get(code, code)
-        return await conn.fetchrow(
+        typedoc_id = _string_id(typedocs)
+        name = TYPEDOC_LABELS.get(typedoc_id, typedoc_id)
+        row = await conn.fetchrow(
             """
-            INSERT INTO typedoc (code, name, description)
+            INSERT INTO TYPEDOC (typedoc_id, name, description)
             VALUES ($1, $2, $3)
-            ON CONFLICT (code) DO UPDATE SET
+            ON CONFLICT (typedoc_id) DO UPDATE SET
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING *
             """,
-            code, name, "Auto-created from MongoDB documents.typedocs field",
+            typedoc_id,
+            name,
+            "Auto-created from MongoDB documents.typedocs field",
         )
+        await self._mongo_upsert_aux(
+            "typedocs",
+            {"typedoc_id": typedoc_id},
+            {"name": name, "description": "Auto-created from MongoDB documents.typedocs field"},
+        )
+        return row
 
-    async def _pg_lookup_user_id(self, conn: asyncpg.Connection, user_map_id: str | None) -> int | None:
-        if not user_map_id:
-            return None
-        user_doc = await self.users.find_by_map_id(user_map_id)
-        if not user_doc:
-            return None
-        pg_user = await self._pg_upsert_user(conn, user_doc)
-        return pg_user["user_id"]
+    async def _pg_upsert_keyword(self, conn: asyncpg.Connection, keyword: dict[str, Any]) -> asyncpg.Record:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO KEYWORD (keyword_id, keyword_name, normalized_name, aliases)
+            VALUES ($1, $2, $3, $4::jsonb)
+            ON CONFLICT (keyword_id) DO UPDATE SET
+                keyword_name = EXCLUDED.keyword_name,
+                normalized_name = EXCLUDED.normalized_name,
+                aliases = EXCLUDED.aliases,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING *
+            """,
+            keyword["keyword_id"],
+            keyword["keyword_name"],
+            keyword["normalized_name"],
+            _jsonb(keyword.get("aliases", [])),
+        )
+        await self._mongo_upsert_aux("keywords", {"keyword_id": keyword["keyword_id"]}, keyword)
+        return row
 
-    async def _pg_upsert_document(self, conn: asyncpg.Connection, document_doc: dict[str, Any]) -> asyncpg.Record:
-        mongo_id = _require_mongo_id(document_doc, "Document")
-        concept_doc = await self.concepts.find_by_map_id(document_doc["conceptMapId"])
-        if not concept_doc:
-            raise ValueError(f"Concept not found for document {document_doc.get('map_id')}")
-        pg_concept = await self._pg_upsert_concept(conn, concept_doc)
-        created_by = await self._pg_lookup_user_id(conn, document_doc.get("createdBy"))
-        updated_by = await self._pg_lookup_user_id(conn, document_doc.get("updatedBy"))
-        existing = await conn.fetchrow("SELECT * FROM document WHERE mongo_id = $1", mongo_id)
-        if existing:
-            pg_document = await conn.fetchrow(
-                """
-                UPDATE document
-                SET title = $2, description = $3, keysearch = $4, status = $5,
-                    created_by = $6, updated_by = $7, updated_at = CURRENT_TIMESTAMP
-                WHERE mongo_id = $1
-                RETURNING *
-                """,
-                mongo_id, document_doc.get("title"), document_doc.get("description"),
-                document_doc.get("keysearch"), document_doc.get("status", "active"), created_by, updated_by,
-            )
-        else:
-            pg_document = await conn.fetchrow(
-                """
-                INSERT INTO document (mongo_id, title, description, keysearch, status, created_by, updated_by)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                RETURNING *
-                """,
-                mongo_id, document_doc.get("title"), document_doc.get("description"),
-                document_doc.get("keysearch"), document_doc.get("status", "active"), created_by, updated_by,
-            )
+    async def _pg_link_document_keyword(
+        self,
+        conn: asyncpg.Connection,
+        document_id: str,
+        keyword_id: str,
+    ) -> None:
         await conn.execute(
             """
-            INSERT INTO doc_concept (concept_id, document_id)
+            INSERT INTO DOCUMENT_KEYWORD (document_id, keyword_id)
             VALUES ($1, $2)
-            ON CONFLICT (concept_id, document_id) DO NOTHING
+            ON CONFLICT (document_id, keyword_id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
             """,
-            pg_concept["concept_id"], pg_document["document_id"],
+            document_id,
+            keyword_id,
+        )
+        await self._mongo_upsert_aux(
+            "document_keywords",
+            {"document_id": document_id, "keyword_id": keyword_id},
+            {},
+        )
+
+    async def _pg_upsert_document(self, conn: asyncpg.Connection, document_doc: dict[str, Any]) -> asyncpg.Record:
+        document_id = _document_id(document_doc)
+        concept_ref = document_doc.get("conceptMapId") or document_doc.get("concept_id")
+        if not concept_ref:
+            raise ValueError(f"Document {document_id} missing conceptMapId/concept_id")
+        concept_doc = await self.concepts.find_by_map_id(str(concept_ref))
+        if not concept_doc:
+            raise ValueError(f"Concept not found for document {document_id}")
+        pg_concept = await self._pg_upsert_concept(conn, concept_doc)
+        topic_id = pg_concept["topic_id"]
+        metadata_id = await self._mongo_upsert_document_metadata(document_doc)
+        row = await conn.fetchrow(
+            """
+            INSERT INTO DOCUMENT (
+                document_id, title, file_path, keysearch, topic_id, metadata_id,
+                content_preview, order_index, page_start, page_end
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (document_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                file_path = EXCLUDED.file_path,
+                keysearch = EXCLUDED.keysearch,
+                topic_id = EXCLUDED.topic_id,
+                metadata_id = EXCLUDED.metadata_id,
+                content_preview = EXCLUDED.content_preview,
+                order_index = EXCLUDED.order_index,
+                page_start = EXCLUDED.page_start,
+                page_end = EXCLUDED.page_end,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING *
+            """,
+            document_id,
+            document_doc.get("title"),
+            _storage_object_key(document_doc),
+            document_doc.get("keysearch"),
+            topic_id,
+            metadata_id,
+            _content_preview(document_doc),
+            document_doc.get("order_index"),
+            document_doc.get("page_start"),
+            document_doc.get("page_end"),
+        )
+        await conn.execute(
+            """
+            INSERT INTO DOC_CONCEPT (concept_id, document_id)
+            VALUES ($1, $2)
+            ON CONFLICT (concept_id, document_id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+            """,
+            pg_concept["concept_id"],
+            row["document_id"],
+        )
+        await self._mongo_upsert_aux(
+            "doc_concepts",
+            {"concept_id": pg_concept["concept_id"], "document_id": row["document_id"]},
+            {},
         )
         typedoc = await self._pg_upsert_typedoc(conn, document_doc.get("typedocs"))
         if typedoc:
             await conn.execute(
                 """
-                INSERT INTO doc_type (document_id, typedoc_id)
+                INSERT INTO DOC_TYPE (document_id, typedoc_id)
                 VALUES ($1, $2)
-                ON CONFLICT (document_id, typedoc_id) DO NOTHING
+                ON CONFLICT (document_id, typedoc_id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
                 """,
-                pg_document["document_id"], typedoc["typedoc_id"],
+                row["document_id"],
+                typedoc["typedoc_id"],
             )
-        return pg_document
+            await self._mongo_upsert_aux(
+                "doc_types",
+                {"document_id": row["document_id"], "typedoc_id": typedoc["typedoc_id"]},
+                {},
+            )
+        for keyword in _split_keywords(document_doc.get("keysearch")):
+            pg_keyword = await self._pg_upsert_keyword(conn, keyword)
+            await self._pg_link_document_keyword(conn, row["document_id"], pg_keyword["keyword_id"])
+        await self._pg_rebuild_topic_bag(conn, topic_id)
+        return row
+
+    async def _pg_rebuild_topic_bag(self, conn: asyncpg.Connection, topic_id: str) -> asyncpg.Record:
+        doc_rows = await conn.fetch(
+            "SELECT document_id, title, keysearch FROM DOCUMENT WHERE topic_id = $1 ORDER BY document_id",
+            topic_id,
+        )
+        document_ids = [row["document_id"] for row in doc_rows]
+        keyword_rows = await conn.fetch(
+            """
+            SELECT DISTINCT k.keyword_id, k.keyword_name, k.normalized_name, k.aliases
+            FROM KEYWORD k
+            JOIN DOCUMENT_KEYWORD dk ON dk.keyword_id = k.keyword_id
+            JOIN DOCUMENT d ON d.document_id = dk.document_id
+            WHERE d.topic_id = $1
+            ORDER BY k.keyword_id
+            """,
+            topic_id,
+        )
+        keyword_refs = [
+            {
+                "keyword_id": row["keyword_id"],
+                "keyword_name": row["keyword_name"],
+                "normalized_name": row["normalized_name"],
+                "aliases": json.loads(row["aliases"]) if isinstance(row["aliases"], str) else (row["aliases"] or []),
+            }
+            for row in keyword_rows
+        ]
+        embedding_text = " ".join(
+            [f"topic_id: {topic_id}"]
+            + [str(row["title"] or "") for row in doc_rows]
+            + [str(ref["keyword_name"] or "") for ref in keyword_refs]
+        ).strip()
+        topic_bag_id = _string_id(f"TB_{topic_id}")
+        row = await conn.fetchrow(
+            """
+            INSERT INTO TOPIC_BAG (
+                topic_bag_id, topic_id, owner_type, owner_id, document_ids,
+                keyword_refs, embedding_text, embedding
+            )
+            VALUES ($1, $2, 'topic', $2, $3::jsonb, $4::jsonb, $5, $6::jsonb)
+            ON CONFLICT (topic_bag_id) DO UPDATE SET
+                topic_id = EXCLUDED.topic_id,
+                owner_type = EXCLUDED.owner_type,
+                owner_id = EXCLUDED.owner_id,
+                document_ids = EXCLUDED.document_ids,
+                keyword_refs = EXCLUDED.keyword_refs,
+                embedding_text = EXCLUDED.embedding_text,
+                embedding = EXCLUDED.embedding,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING *
+            """,
+            topic_bag_id,
+            topic_id,
+            _jsonb(document_ids),
+            _jsonb(keyword_refs),
+            embedding_text,
+            _jsonb([]),
+        )
+        await self._mongo_upsert_aux(
+            "topic_bags",
+            {"topic_bag_id": topic_bag_id},
+            {
+                "topic_id": topic_id,
+                "owner_type": "topic",
+                "owner_id": topic_id,
+                "document_ids": document_ids,
+                "keyword_refs": keyword_refs,
+                "embedding_text": embedding_text,
+                "embedding": [],
+            },
+        )
+        return row
 
     # ---------- Neo4j sync helpers ----------
 
+    async def _neo4j_sync_role_user(self, driver: AsyncDriver, pg_user: asyncpg.Record) -> None:
+        async with driver.session(database=settings.NEO4J_DATABASE) as session:
+            await session.run(
+                """
+                MERGE (r:Role {role_id: $role_id})
+                SET r.name = $role_name,
+                    r.description = $role_description
+                MERGE (u:User {user_id: $user_id})
+                SET u.name = $user_name,
+                    u.birth_date = $birth_date
+                MERGE (u)-[:HAS_ROLE]->(r)
+                """,
+                role_id=pg_user["role_id"],
+                role_name=ROLE_LABELS.get(str(pg_user["role_id"]), str(pg_user["role_id"])),
+                role_description="Auto-created from MongoDB users.role field",
+                user_id=pg_user["user_id"],
+                user_name=pg_user["name"],
+                birth_date=str(pg_user["birth_date"]) if pg_user["birth_date"] else None,
+            )
+
     async def _neo4j_sync_class(self, driver: AsyncDriver, pg_class: asyncpg.Record) -> None:
+        """Create Class node and attach it to root Thing.
+
+        Required Neo4j pattern:
+        (:Thing {thing_name: 'STEM'})-[:HAS_CLASS]->(:Class)
+        """
         async with driver.session(database=settings.NEO4J_DATABASE) as session:
             await session.run(
                 """
                 MERGE (root:Thing {thing_name: 'STEM'})
-                MERGE (c:Class {pg_id: $pg_id})
-                SET c.class_name = $class_name,
-                    c.grade = $grade
+                SET root.name = 'STEM',
+                    root.description = 'Root node of STEM learning knowledge graph'
+
+                MERGE (c:Class {class_id: $class_id})
+                SET c.pg_id = $class_id,
+                    c.name = $name,
+                    c.class_name = $name,
+                    c.grade = $grade,
+                    c.section = $section
+
                 MERGE (root)-[:HAS_CLASS]->(c)
                 """,
-                pg_id=pg_class["class_id"],
-                class_name=pg_class["name"] or f"Lớp {pg_class['grade']}",
+                class_id=pg_class["class_id"],
+                name=pg_class["section"] or pg_class["class_id"],
                 grade=pg_class["grade"],
+                section=pg_class["section"],
             )
 
     async def _neo4j_sync_subject(self, driver: AsyncDriver, pg_subject: asyncpg.Record) -> None:
+        """Create Subject node and attach it to its Class node(s).
+
+        Required Neo4j pattern:
+        (:Class)-[:HAS_SUBJECT]->(:Subject)
+        """
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
+            class_rows = await conn.fetch(
                 """
-                SELECT c.* FROM class c
-                JOIN class_subject cs ON cs.class_id = c.class_id
+                SELECT c.*
+                FROM CLASS c
+                JOIN CLASS_SUBJECT cs ON cs.class_id = c.class_id
                 WHERE cs.subject_id = $1
                 """,
                 pg_subject["subject_id"],
             )
+
         async with driver.session(database=settings.NEO4J_DATABASE) as session:
             await session.run(
                 """
-                MERGE (s:Subject {pg_id: $pg_id})
-                SET s.subject_name = $subject_name,
+                MERGE (s:Subject {subject_id: $subject_id})
+                SET s.pg_id = $subject_id,
+                    s.name = $name,
                     s.description = $description
                 """,
-                pg_id=pg_subject["subject_id"],
-                subject_name=pg_subject["name"],
+                subject_id=pg_subject["subject_id"],
+                name=pg_subject["name"],
                 description=pg_subject["description"],
             )
-            for pg_class in rows:
-                await self._neo4j_sync_class(driver, pg_class)
+
+        for pg_class in class_rows:
+            await self._neo4j_sync_class(driver, pg_class)
+            async with driver.session(database=settings.NEO4J_DATABASE) as session:
                 await session.run(
                     """
-                    MATCH (c:Class {pg_id: $class_id}), (s:Subject {pg_id: $subject_id})
+                    MATCH (c:Class {class_id: $class_id})
+                    MATCH (s:Subject {subject_id: $subject_id})
                     MERGE (c)-[:HAS_SUBJECT]->(s)
                     """,
-                    class_id=pg_class["class_id"], subject_id=pg_subject["subject_id"],
+                    class_id=pg_class["class_id"],
+                    subject_id=pg_subject["subject_id"],
                 )
 
     async def _neo4j_sync_topic(self, driver: AsyncDriver, pg_topic: asyncpg.Record) -> None:
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
-            pg_subject = await conn.fetchrow("SELECT * FROM subject WHERE subject_id = $1", pg_topic["subject_id"])
+            pg_subject = await conn.fetchrow("SELECT * FROM SUBJECT WHERE subject_id = $1", pg_topic["subject_id"])
         if pg_subject:
             await self._neo4j_sync_subject(driver, pg_subject)
         async with driver.session(database=settings.NEO4J_DATABASE) as session:
             await session.run(
                 """
-                MERGE (t:Topic {pg_id: $pg_id})
-                SET t.topic_name = $topic_name,
-                    t.topicNumber = $topic_number,
-                    t.description = $description
+                MERGE (t:Topic {topic_id: $topic_id})
+                SET t.pg_id = $topic_id,
+                    t.name = $name
                 WITH t
-                MATCH (s:Subject {pg_id: $subject_id})
+                MATCH (s:Subject {subject_id: $subject_id})
                 MERGE (s)-[:HAS_TOPIC]->(t)
+                MERGE (t)-[:BELONGS_TO_SUBJECT]->(s)
                 """,
-                pg_id=pg_topic["topic_id"],
-                topic_name=pg_topic["name"],
-                topic_number=pg_topic["topic_number"],
-                description=pg_topic["description"],
+                topic_id=pg_topic["topic_id"],
+                name=pg_topic["name"],
                 subject_id=pg_topic["subject_id"],
             )
 
     async def _neo4j_sync_concept(self, driver: AsyncDriver, pg_concept: asyncpg.Record) -> None:
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
-            pg_topic = await conn.fetchrow("SELECT * FROM topic WHERE topic_id = $1", pg_concept["topic_id"])
+            pg_topic = await conn.fetchrow("SELECT * FROM TOPIC WHERE topic_id = $1", pg_concept["topic_id"])
         if pg_topic:
             await self._neo4j_sync_topic(driver, pg_topic)
         async with driver.session(database=settings.NEO4J_DATABASE) as session:
             await session.run(
                 """
-                MERGE (c:Concept {pg_id: $pg_id})
-                SET c.concept_name = $concept_name,
-                    c.conceptNumber = $concept_number,
-                    c.definition = $definition
+                MERGE (c:Concept {concept_id: $concept_id})
+                SET c.pg_id = $concept_id,
+                    c.title = $name,
+                    c.name = $name,
+                    c.definition = $definition,
+                    c.file_path = $file_path
                 WITH c
-                MATCH (t:Topic {pg_id: $topic_id})
+                MATCH (t:Topic {topic_id: $topic_id})
                 MERGE (t)-[:HAS_CONCEPT]->(c)
+                MERGE (c)-[:BELONGS_TO_TOPIC]->(t)
                 """,
-                pg_id=pg_concept["concept_id"],
-                concept_name=pg_concept["name"],
-                concept_number=pg_concept["concept_number"],
+                concept_id=pg_concept["concept_id"],
+                name=pg_concept["name"],
                 definition=pg_concept["definition"],
+                file_path=pg_concept["file_path"],
                 topic_id=pg_concept["topic_id"],
             )
 
@@ -576,49 +779,153 @@ class SyncService:
         async with pool.acquire() as conn:
             concept_rows = await conn.fetch(
                 """
-                SELECT c.* FROM concept c
-                JOIN doc_concept dc ON dc.concept_id = c.concept_id
+                SELECT c.* FROM CONCEPT c
+                JOIN DOC_CONCEPT dc ON dc.concept_id = c.concept_id
                 WHERE dc.document_id = $1
                 """,
                 pg_document["document_id"],
             )
+            type_rows = await conn.fetch(
+                """
+                SELECT td.* FROM TYPEDOC td
+                JOIN DOC_TYPE dt ON dt.typedoc_id = td.typedoc_id
+                WHERE dt.document_id = $1
+                """,
+                pg_document["document_id"],
+            )
+            keyword_rows = await conn.fetch(
+                """
+                SELECT k.* FROM KEYWORD k
+                JOIN DOCUMENT_KEYWORD dk ON dk.keyword_id = k.keyword_id
+                WHERE dk.document_id = $1
+                """,
+                pg_document["document_id"],
+            )
+            topic_bag = await conn.fetchrow("SELECT * FROM TOPIC_BAG WHERE topic_id = $1", pg_document["topic_id"])
         for pg_concept in concept_rows:
             await self._neo4j_sync_concept(driver, pg_concept)
         async with driver.session(database=settings.NEO4J_DATABASE) as session:
             await session.run(
                 """
-                MERGE (d:Document {pg_id: $pg_id})
-                SET d.document_name = $document_name,
-                    d.description = $description,
-                    d.status = $status
+                MERGE (d:Document {document_id: $document_id})
+                SET d.pg_id = $document_id,
+                    d.title = $title,
+                    d.file_path = $file_path,
+                    d.metadata_id = $metadata_id,
+                    d.content_preview = $content_preview,
+                    d.order_index = $order_index,
+                    d.page_start = $page_start,
+                    d.page_end = $page_end
                 """,
-                pg_id=pg_document["document_id"],
-                document_name=pg_document["title"],
-                description=pg_document["description"],
-                status=pg_document["status"],
+                document_id=pg_document["document_id"],
+                title=pg_document["title"],
+                file_path=pg_document["file_path"],
+                metadata_id=pg_document["metadata_id"],
+                content_preview=pg_document["content_preview"],
+                order_index=pg_document["order_index"],
+                page_start=pg_document["page_start"],
+                page_end=pg_document["page_end"],
             )
             for pg_concept in concept_rows:
                 await session.run(
                     """
-                    MATCH (c:Concept {pg_id: $concept_id}), (d:Document {pg_id: $document_id})
+                    MATCH (c:Concept {concept_id: $concept_id})
+                    MATCH (d:Document {document_id: $document_id})
                     MERGE (c)-[:HAS_DOCUMENT]->(d)
+                    MERGE (d)-[:COVERS_CONCEPT]->(c)
                     """,
-                    document_id=pg_document["document_id"], concept_id=pg_concept["concept_id"],
+                    concept_id=pg_concept["concept_id"],
+                    document_id=pg_document["document_id"],
                 )
-
-            # Keep keysearch as Keyword nodes, not as a property on Document.
-            for keyword in _split_keywords(pg_document.get("keysearch")):
+            for td in type_rows:
                 await session.run(
                     """
-                    MATCH (d:Document {pg_id: $document_id})
-                    MERGE (k:Keyword {keyword_slug: $keyword_slug})
-                    SET k.keyword_name = $keyword_name
+                    MATCH (d:Document {document_id: $document_id})
+                    MERGE (td:TypeDoc {typedoc_id: $typedoc_id})
+                    SET td.name = $name,
+                        td.description = $description
+                    MERGE (d)-[:HAS_TYPE]->(td)
+                    """,
+                    document_id=pg_document["document_id"],
+                    typedoc_id=td["typedoc_id"],
+                    name=td["name"],
+                    description=td["description"],
+                )
+            for keyword in keyword_rows:
+                aliases = keyword["aliases"]
+                if isinstance(aliases, str):
+                    aliases = json.loads(aliases)
+                await session.run(
+                    """
+                    MATCH (d:Document {document_id: $document_id})
+                    MERGE (k:Keyword {keyword_id: $keyword_id})
+                    SET k.pg_id = $keyword_id,
+                        k.keyword_name = $keyword_name,
+                        k.name = $keyword_name,
+                        k.normalized_name = $normalized_name,
+                        k.aliases = $aliases
                     MERGE (d)-[:HAS_KEYWORD]->(k)
                     """,
                     document_id=pg_document["document_id"],
-                    keyword_slug=keyword["keyword_slug"],
+                    keyword_id=keyword["keyword_id"],
                     keyword_name=keyword["keyword_name"],
+                    normalized_name=keyword["normalized_name"],
+                    aliases=aliases or [],
                 )
+            if topic_bag:
+                await self._neo4j_sync_topic_bag(driver, topic_bag)
+
+    async def _neo4j_sync_topic_bag(self, driver: AsyncDriver, topic_bag: asyncpg.Record) -> None:
+        def _loads(value: Any) -> Any:
+            return json.loads(value) if isinstance(value, str) else value
+
+        keyword_refs = _loads(topic_bag["keyword_refs"]) or []
+        keyword_ids = [ref.get("keyword_id") for ref in keyword_refs if ref.get("keyword_id")]
+        keyword_names = [ref.get("keyword_name") for ref in keyword_refs if ref.get("keyword_name")]
+        normalized_names = [ref.get("normalized_name") for ref in keyword_refs if ref.get("normalized_name")]
+        aliases: list[str] = []
+        keyword_alias_pairs: list[str] = []
+        for ref in keyword_refs:
+            for alias in ref.get("aliases") or []:
+                aliases.append(alias)
+                if ref.get("keyword_id"):
+                    keyword_alias_pairs.append(f"{ref['keyword_id']}::{alias}")
+
+        async with driver.session(database=settings.NEO4J_DATABASE) as session:
+            await session.run(
+                """
+                MATCH (t:Topic {topic_id: $topic_id})
+                MERGE (bag:TopicBag {topic_bag_id: $topic_bag_id})
+                SET bag.pg_id = $topic_bag_id,
+                    bag.owner_type = $owner_type,
+                    bag.owner_id = $owner_id,
+                    bag.topic_id = $topic_id,
+                    bag.document_ids = $document_ids,
+                    bag.keyword_ids = $keyword_ids,
+                    bag.keyword_names = $keyword_names,
+                    bag.normalized_names = $normalized_names,
+                    bag.aliases = $aliases,
+                    bag.keyword_alias_pairs = $keyword_alias_pairs,
+                    bag.embedding_text = $embedding_text,
+                    bag.embedding_model = $embedding_model,
+                    bag.embedding = $embedding
+                MERGE (t)-[:HAS_TOPIC_BAG]->(bag)
+                """,
+                topic_bag_id=topic_bag["topic_bag_id"],
+                owner_type=topic_bag["owner_type"],
+                owner_id=topic_bag["owner_id"],
+                topic_id=topic_bag["topic_id"],
+                document_ids=_loads(topic_bag["document_ids"]) or [],
+                keyword_ids=keyword_ids,
+                keyword_names=keyword_names,
+                normalized_names=normalized_names,
+                aliases=aliases,
+                keyword_alias_pairs=keyword_alias_pairs,
+                embedding_text=topic_bag["embedding_text"],
+                embedding_model=settings.EMBEDDING_MODEL,
+                embedding=_loads(topic_bag["embedding"]) or [],
+            )
+
     # ---------- Public sync methods ----------
 
     async def sync_class(self, map_id: str) -> dict[str, Any]:
@@ -631,7 +938,7 @@ class SyncService:
             pg_row = await self._pg_upsert_class(conn, doc)
         driver = get_neo4j_driver()
         await self._neo4j_sync_class(driver, pg_row)
-        return {"entity": "class", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["class_id"]}
+        return {"entity": "class", "map_id": map_id, "pg_id": pg_row["class_id"]}
 
     async def sync_subject(self, map_id: str) -> dict[str, Any]:
         await self.ensure_targets_ready()
@@ -643,7 +950,7 @@ class SyncService:
             pg_row = await self._pg_upsert_subject(conn, doc)
         driver = get_neo4j_driver()
         await self._neo4j_sync_subject(driver, pg_row)
-        return {"entity": "subject", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["subject_id"]}
+        return {"entity": "subject", "map_id": map_id, "pg_id": pg_row["subject_id"]}
 
     async def sync_topic(self, map_id: str) -> dict[str, Any]:
         await self.ensure_targets_ready()
@@ -655,7 +962,7 @@ class SyncService:
             pg_row = await self._pg_upsert_topic(conn, doc)
         driver = get_neo4j_driver()
         await self._neo4j_sync_topic(driver, pg_row)
-        return {"entity": "topic", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["topic_id"]}
+        return {"entity": "topic", "map_id": map_id, "pg_id": pg_row["topic_id"]}
 
     async def sync_concept(self, map_id: str) -> dict[str, Any]:
         await self.ensure_targets_ready()
@@ -667,7 +974,7 @@ class SyncService:
             pg_row = await self._pg_upsert_concept(conn, doc)
         driver = get_neo4j_driver()
         await self._neo4j_sync_concept(driver, pg_row)
-        return {"entity": "concept", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["concept_id"]}
+        return {"entity": "concept", "map_id": map_id, "pg_id": pg_row["concept_id"]}
 
     async def sync_user(self, map_id: str) -> dict[str, Any]:
         await self.ensure_targets_ready()
@@ -677,8 +984,9 @@ class SyncService:
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
             pg_row = await self._pg_upsert_user(conn, doc)
-        # Current light KG does not create User nodes.
-        return {"entity": "user", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["user_id"]}
+        driver = get_neo4j_driver()
+        await self._neo4j_sync_role_user(driver, pg_row)
+        return {"entity": "user", "map_id": map_id, "pg_id": pg_row["user_id"]}
 
     async def sync_document(self, map_id: str) -> dict[str, Any]:
         await self.ensure_targets_ready()
@@ -690,7 +998,7 @@ class SyncService:
             pg_row = await self._pg_upsert_document(conn, doc)
         driver = get_neo4j_driver()
         await self._neo4j_sync_document(driver, pg_row)
-        return {"entity": "document", "map_id": map_id, "mongo_id": _mongo_id(doc), "pg_id": pg_row["document_id"]}
+        return {"entity": "document", "map_id": map_id, "pg_id": pg_row["document_id"]}
 
     async def sync_all(self) -> dict[str, Any]:
         await self.ensure_targets_ready()

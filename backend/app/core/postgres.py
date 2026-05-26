@@ -14,9 +14,9 @@ def _quote_ident(identifier: str) -> str:
     return f'"{identifier}"'
 
 
+# PostgreSQL schema aligned with the provided migration files.
+# All business IDs are VARCHAR(100), not INTEGER/BIGSERIAL.
 SCHEMA_SQL = """
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 CREATE OR REPLACE FUNCTION set_updated_at()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -25,224 +25,218 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE TABLE IF NOT EXISTS class (
-    class_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    grade INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS SUBJECT (
+    subject_id VARCHAR(100) PRIMARY KEY,
     name VARCHAR(255),
-    section VARCHAR(100),
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_class_grade_section UNIQUE (grade, section)
-);
-
-CREATE TABLE IF NOT EXISTS subject (
-    subject_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    name VARCHAR(255) NOT NULL UNIQUE,
     description TEXT,
-    file_path TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS typedoc (
-    typedoc_id BIGSERIAL PRIMARY KEY,
-    code VARCHAR(50) UNIQUE,
-    name VARCHAR(255) NOT NULL UNIQUE,
+CREATE TABLE IF NOT EXISTS CLASS (
+    class_id VARCHAR(100) PRIMARY KEY,
+    grade INTEGER,
+    section VARCHAR(50),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS TYPEDOC (
+    typedoc_id VARCHAR(100) PRIMARY KEY,
+    name VARCHAR(255),
     description TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS topic (
-    topic_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    subject_id BIGINT NOT NULL,
-    name VARCHAR(255) NOT NULL,
-    description TEXT,
-    topic_number INTEGER,
-    period_count INTEGER,
-    file_path TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_topic_subject FOREIGN KEY (subject_id) REFERENCES subject(subject_id) ON DELETE CASCADE,
-    CONSTRAINT uq_topic_subject_name UNIQUE (subject_id, name)
+CREATE TABLE IF NOT EXISTS TOPIC (
+    topic_id VARCHAR(100) PRIMARY KEY,
+    subject_id VARCHAR(100) NOT NULL REFERENCES SUBJECT(subject_id),
+    name VARCHAR(255),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS concept (
-    concept_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    topic_id BIGINT NOT NULL,
-    name VARCHAR(255) NOT NULL,
+CREATE TABLE IF NOT EXISTS CONCEPT (
+    concept_id VARCHAR(100) PRIMARY KEY,
+    topic_id VARCHAR(100) NOT NULL REFERENCES TOPIC(topic_id),
+    name VARCHAR(255),
     definition TEXT,
-    concept_number INTEGER,
-    file_path TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_concept_topic FOREIGN KEY (topic_id) REFERENCES topic(topic_id) ON DELETE CASCADE,
-    CONSTRAINT uq_concept_topic_name UNIQUE (topic_id, name)
+    file_path VARCHAR(500),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS roles (
-    role_id BIGSERIAL PRIMARY KEY,
-    code VARCHAR(50) UNIQUE,
-    name VARCHAR(100) NOT NULL UNIQUE,
+CREATE TABLE IF NOT EXISTS ROLES (
+    role_id VARCHAR(100) PRIMARY KEY,
+    name VARCHAR(255),
     description TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS app_user (
-    user_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    name VARCHAR(255) NOT NULL,
-    email VARCHAR(255) UNIQUE,
-    gender VARCHAR(50),
-    address TEXT,
+CREATE TABLE IF NOT EXISTS "USER" (
+    user_id VARCHAR(100) PRIMARY KEY,
+    name VARCHAR(255),
     birth_date DATE,
-    role_id BIGINT,
-    avatar_image TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_user_role FOREIGN KEY (role_id) REFERENCES roles(role_id) ON DELETE SET NULL
+    role_id VARCHAR(100) NOT NULL REFERENCES ROLES(role_id),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS document (
-    document_id BIGSERIAL PRIMARY KEY,
-    mongo_id TEXT UNIQUE,
-    title VARCHAR(500) NOT NULL,
-    description TEXT,
+CREATE TABLE IF NOT EXISTS DOCUMENT (
+    document_id VARCHAR(100) PRIMARY KEY,
+    title VARCHAR(255),
+    file_path VARCHAR(500),
     keysearch TEXT,
-    status VARCHAR(50) DEFAULT 'draft',
-    created_by BIGINT,
-    updated_by BIGINT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_document_created_by FOREIGN KEY (created_by) REFERENCES app_user(user_id) ON DELETE SET NULL,
-    CONSTRAINT fk_document_updated_by FOREIGN KEY (updated_by) REFERENCES app_user(user_id) ON DELETE SET NULL
+    topic_id VARCHAR(100) NOT NULL REFERENCES TOPIC(topic_id),
+    metadata_id VARCHAR(255),
+    content_preview TEXT,
+    order_index INTEGER,
+    page_start INTEGER,
+    page_end INTEGER,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS class_subject (
-    class_id BIGINT NOT NULL,
-    subject_id BIGINT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (class_id, subject_id),
-    CONSTRAINT fk_class_subject_class FOREIGN KEY (class_id) REFERENCES class(class_id) ON DELETE CASCADE,
-    CONSTRAINT fk_class_subject_subject FOREIGN KEY (subject_id) REFERENCES subject(subject_id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS CLASS_SUBJECT (
+    class_id VARCHAR(100) NOT NULL REFERENCES CLASS(class_id),
+    subject_id VARCHAR(100) NOT NULL REFERENCES SUBJECT(subject_id),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (class_id, subject_id)
 );
 
-CREATE TABLE IF NOT EXISTS doc_concept (
-    concept_id BIGINT NOT NULL,
-    document_id BIGINT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (concept_id, document_id),
-    CONSTRAINT fk_doc_concept_concept FOREIGN KEY (concept_id) REFERENCES concept(concept_id) ON DELETE CASCADE,
-    CONSTRAINT fk_doc_concept_document FOREIGN KEY (document_id) REFERENCES document(document_id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS DOC_CONCEPT (
+    concept_id VARCHAR(100) NOT NULL REFERENCES CONCEPT(concept_id),
+    document_id VARCHAR(100) NOT NULL REFERENCES DOCUMENT(document_id),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (concept_id, document_id)
 );
 
-CREATE TABLE IF NOT EXISTS doc_type (
-    document_id BIGINT NOT NULL,
-    typedoc_id BIGINT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (document_id, typedoc_id),
-    CONSTRAINT fk_doc_type_document FOREIGN KEY (document_id) REFERENCES document(document_id) ON DELETE CASCADE,
-    CONSTRAINT fk_doc_type_typedoc FOREIGN KEY (typedoc_id) REFERENCES typedoc(typedoc_id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS DOC_TYPE (
+    document_id VARCHAR(100) NOT NULL REFERENCES DOCUMENT(document_id),
+    typedoc_id VARCHAR(100) NOT NULL REFERENCES TYPEDOC(typedoc_id),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (document_id, typedoc_id)
 );
 
-CREATE TABLE IF NOT EXISTS log (
-    log_id BIGSERIAL PRIMARY KEY,
-    user_id BIGINT,
-    document_id BIGINT,
-    action VARCHAR(100) NOT NULL,
-    description TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_log_user FOREIGN KEY (user_id) REFERENCES app_user(user_id) ON DELETE SET NULL,
-    CONSTRAINT fk_log_document FOREIGN KEY (document_id) REFERENCES document(document_id) ON DELETE SET NULL
+CREATE TABLE IF NOT EXISTS LOG (
+    log_id VARCHAR(100) PRIMARY KEY,
+    user_id VARCHAR(100) NOT NULL REFERENCES "USER"(user_id),
+    doc_id VARCHAR(100) NOT NULL REFERENCES DOCUMENT(document_id),
+    action VARCHAR(100),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_topic_subject_id ON topic(subject_id);
-CREATE INDEX IF NOT EXISTS idx_concept_topic_id ON concept(topic_id);
-CREATE INDEX IF NOT EXISTS idx_document_status ON document(status);
-CREATE INDEX IF NOT EXISTS idx_log_user_id ON log(user_id);
-CREATE INDEX IF NOT EXISTS idx_log_document_id ON log(document_id);
+CREATE TABLE IF NOT EXISTS KEYWORD (
+    keyword_id VARCHAR(100) PRIMARY KEY,
+    keyword_name VARCHAR(255) NOT NULL,
+    normalized_name VARCHAR(255),
+    aliases JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS DOCUMENT_KEYWORD (
+    document_id VARCHAR(100) NOT NULL REFERENCES DOCUMENT(document_id),
+    keyword_id VARCHAR(100) NOT NULL REFERENCES KEYWORD(keyword_id),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (document_id, keyword_id)
+);
+
+CREATE TABLE IF NOT EXISTS TOPIC_BAG (
+    topic_bag_id VARCHAR(100) PRIMARY KEY,
+    topic_id VARCHAR(100) NOT NULL REFERENCES TOPIC(topic_id),
+    owner_type VARCHAR(50) NOT NULL DEFAULT 'topic',
+    owner_id VARCHAR(100) NOT NULL,
+    document_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    keyword_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_text TEXT,
+    embedding JSONB,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_subject_id ON TOPIC(subject_id);
+CREATE INDEX IF NOT EXISTS idx_concept_topic_id ON CONCEPT(topic_id);
+CREATE INDEX IF NOT EXISTS idx_document_topic_id ON DOCUMENT(topic_id);
+CREATE INDEX IF NOT EXISTS idx_doc_concept_document_id ON DOC_CONCEPT(document_id);
+CREATE INDEX IF NOT EXISTS idx_document_keyword_keyword_id ON DOCUMENT_KEYWORD(keyword_id);
+CREATE INDEX IF NOT EXISTS idx_topic_bag_topic_id ON TOPIC_BAG(topic_id);
 """
 
-# Migration block for databases that were created by older project versions.
-# - mongo_map_id was the old, wrong name and stored Mongo map_id.
-# - mongo_id is now the MongoDB ObjectId string.
-# - document.topic_id, document.file_path, document.mongo_metadata_id are no longer used.
-MIGRATION_SQL = """
-ALTER TABLE IF EXISTS class ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-ALTER TABLE IF EXISTS subject ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-ALTER TABLE IF EXISTS topic ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-ALTER TABLE IF EXISTS concept ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-ALTER TABLE IF EXISTS document ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-ALTER TABLE IF EXISTS app_user ADD COLUMN IF NOT EXISTS mongo_id TEXT;
-
-DROP INDEX IF EXISTS idx_document_topic_id;
-DROP INDEX IF EXISTS idx_document_mongo_metadata_id;
-ALTER TABLE IF EXISTS document DROP CONSTRAINT IF EXISTS fk_document_topic;
-ALTER TABLE IF EXISTS document DROP COLUMN IF EXISTS topic_id;
-ALTER TABLE IF EXISTS document DROP COLUMN IF EXISTS file_path;
-ALTER TABLE IF EXISTS document DROP COLUMN IF EXISTS mongo_metadata_id;
-
-ALTER TABLE IF EXISTS class DROP COLUMN IF EXISTS mongo_map_id;
-ALTER TABLE IF EXISTS subject DROP COLUMN IF EXISTS mongo_map_id;
-ALTER TABLE IF EXISTS topic DROP COLUMN IF EXISTS mongo_map_id;
-ALTER TABLE IF EXISTS concept DROP COLUMN IF EXISTS mongo_map_id;
-ALTER TABLE IF EXISTS document DROP COLUMN IF EXISTS mongo_map_id;
-ALTER TABLE IF EXISTS app_user DROP COLUMN IF EXISTS mongo_map_id;
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_class_mongo_id ON class(mongo_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_subject_mongo_id ON subject(mongo_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_topic_mongo_id ON topic(mongo_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_concept_mongo_id ON concept(mongo_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_document_mongo_id ON document(mongo_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_app_user_mongo_id ON app_user(mongo_id);
+# If the app previously created the old BIGSERIAL schema, drop only the sync target
+# tables. MongoDB remains the source of truth and can re-sync data.
+DROP_LEGACY_SCHEMA_SQL = """
+DROP TABLE IF EXISTS TOPIC_BAG CASCADE;
+DROP TABLE IF EXISTS DOCUMENT_KEYWORD CASCADE;
+DROP TABLE IF EXISTS KEYWORD CASCADE;
+DROP TABLE IF EXISTS LOG CASCADE;
+DROP TABLE IF EXISTS DOC_TYPE CASCADE;
+DROP TABLE IF EXISTS DOC_CONCEPT CASCADE;
+DROP TABLE IF EXISTS CLASS_SUBJECT CASCADE;
+DROP TABLE IF EXISTS DOCUMENT CASCADE;
+DROP TABLE IF EXISTS CONCEPT CASCADE;
+DROP TABLE IF EXISTS TOPIC CASCADE;
+DROP TABLE IF EXISTS "USER" CASCADE;
+DROP TABLE IF EXISTS APP_USER CASCADE;
+DROP TABLE IF EXISTS ROLES CASCADE;
+DROP TABLE IF EXISTS TYPEDOC CASCADE;
+DROP TABLE IF EXISTS CLASS CASCADE;
+DROP TABLE IF EXISTS SUBJECT CASCADE;
+DROP TABLE IF EXISTS SEARCH_BAG CASCADE;
 """
 
-# For older PostgreSQL versions, keep trigger creation idempotent via DO blocks.
 TRIGGER_SQL = """
 DO $$ BEGIN
-    CREATE TRIGGER trg_subject_updated_at BEFORE UPDATE ON subject FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_subject_updated_at BEFORE UPDATE ON SUBJECT FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_class_updated_at BEFORE UPDATE ON class FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_class_updated_at BEFORE UPDATE ON CLASS FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_typedoc_updated_at BEFORE UPDATE ON typedoc FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_typedoc_updated_at BEFORE UPDATE ON TYPEDOC FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_topic_updated_at BEFORE UPDATE ON topic FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_topic_updated_at BEFORE UPDATE ON TOPIC FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_concept_updated_at BEFORE UPDATE ON concept FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_concept_updated_at BEFORE UPDATE ON CONCEPT FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_roles_updated_at BEFORE UPDATE ON roles FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_roles_updated_at BEFORE UPDATE ON ROLES FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_app_user_updated_at BEFORE UPDATE ON app_user FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_user_updated_at BEFORE UPDATE ON "USER" FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_document_updated_at BEFORE UPDATE ON document FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_document_updated_at BEFORE UPDATE ON DOCUMENT FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_class_subject_updated_at BEFORE UPDATE ON class_subject FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_class_subject_updated_at BEFORE UPDATE ON CLASS_SUBJECT FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_doc_concept_updated_at BEFORE UPDATE ON doc_concept FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_doc_concept_updated_at BEFORE UPDATE ON DOC_CONCEPT FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_doc_type_updated_at BEFORE UPDATE ON doc_type FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_doc_type_updated_at BEFORE UPDATE ON DOC_TYPE FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
-    CREATE TRIGGER trg_log_updated_at BEFORE UPDATE ON log FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    CREATE TRIGGER trg_log_updated_at BEFORE UPDATE ON LOG FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+    CREATE TRIGGER trg_keyword_updated_at BEFORE UPDATE ON KEYWORD FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+    CREATE TRIGGER trg_document_keyword_updated_at BEFORE UPDATE ON DOCUMENT_KEYWORD FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+    CREATE TRIGGER trg_topic_bag_updated_at BEFORE UPDATE ON TOPIC_BAG FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 """
 
@@ -260,6 +254,20 @@ async def ensure_postgres_database() -> None:
         await conn.close()
 
 
+async def _drop_legacy_schema_if_needed(conn: asyncpg.Connection) -> None:
+    data_type = await conn.fetchval(
+        """
+        SELECT data_type
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'class'
+          AND column_name = 'class_id'
+        """
+    )
+    if data_type and data_type not in {"character varying", "text"}:
+        await conn.execute(DROP_LEGACY_SCHEMA_SQL)
+
+
 async def get_pg_pool() -> asyncpg.Pool:
     global _pg_pool
     if _pg_pool is None:
@@ -271,8 +279,8 @@ async def ensure_postgres_ready() -> None:
     await ensure_postgres_database()
     pool = await get_pg_pool()
     async with pool.acquire() as conn:
+        await _drop_legacy_schema_if_needed(conn)
         await conn.execute(SCHEMA_SQL)
-        await conn.execute(MIGRATION_SQL)
         await conn.execute(TRIGGER_SQL)
 
 

@@ -1,20 +1,31 @@
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-from pymongo.errors import CollectionInvalid
+from pymongo.errors import CollectionInvalid, OperationFailure
 
 from app.core.config import settings
 
 _client: AsyncIOMotorClient | None = None
 
-# Các collection chính bám theo mongo.json của dự án.
-# MongoDB sẽ tự tạo database khi collection đầu tiên được tạo hoặc ghi dữ liệu.
+# Collections aligned with the provided Mongo migration file.
+# MongoDB creates the database automatically when collections/indexes are created.
 MONGO_COLLECTIONS: tuple[str, ...] = (
-    "classes",
+    "roles",
+    "users",
     "subjects",
+    "classes",
+    "typedocs",
     "topics",
     "concepts",
     "documents",
-    "users",
+    "class_subjects",
+    "doc_concepts",
+    "doc_types",
+    "logs",
+    "document_metadata",
+    "keywords",
+    "document_keywords",
+    "topic_bags",
 )
+
 
 def get_mongo_client() -> AsyncIOMotorClient:
     global _client
@@ -35,11 +46,10 @@ async def close_mongo_client() -> None:
 
 
 async def ensure_collections() -> None:
-    """Tạo database + collection nếu chưa tồn tại.
+    """Create MongoDB collections on application startup.
 
-    Lưu ý: MongoDB không cần câu lệnh CREATE DATABASE riêng. Database sẽ xuất hiện
-    khi có collection hoặc document đầu tiên. Hàm này chủ động tạo collection để khi
-    user upload lần đầu thì MongoDB Compass đã thấy đủ collection cần dùng.
+    MongoDB has no explicit CREATE DATABASE command; creating collections or
+    indexes materializes the database so Compass can see it before the first upload.
     """
     db = get_database()
     existing = set(await db.list_collection_names())
@@ -50,48 +60,73 @@ async def ensure_collections() -> None:
         try:
             await db.create_collection(collection_name)
         except CollectionInvalid:
-            # Trường hợp collection được request khác tạo cùng lúc.
             pass
 
 
-async def create_indexes() -> None:
-    """Tạo index cho các collection chính.
+async def _safe_create_index(collection, keys, **kwargs) -> None:
+    try:
+        await collection.create_index(keys, **kwargs)
+    except OperationFailure as exc:
+        # During development, old data can violate a newly added unique index.
+        # The app should still boot; the duplicate issue can be cleaned manually.
+        if "duplicate" not in str(exc).lower():
+            raise
 
-    Hàm này an toàn khi gọi nhiều lần. Nếu collection chưa có, MongoDB cũng tạo được,
-    nhưng project vẫn gọi ensure_collections() trước để rõ ràng hơn.
+
+async def create_indexes() -> None:
+    """Create indexes for both the new *_id fields and legacy map_id fields.
+
+    The current API still accepts map_id/classMapId/...; the new DB target uses
+    subject_id/topic_id/... when syncing. Sparse unique indexes let existing
+    map_id-only documents coexist until code backfills the new names.
     """
     db = get_database()
 
-    await db.classes.create_index("map_id", unique=True)
+    await _safe_create_index(db.roles, "role_id", unique=True, sparse=True)
+    await _safe_create_index(db.users, "user_id", unique=True, sparse=True)
+    await _safe_create_index(db.users, "map_id", unique=True, sparse=True)
+    await _safe_create_index(db.users, "email", unique=True, sparse=True)
 
-    await db.subjects.create_index("map_id", unique=True)
-    await db.subjects.create_index("classMapId")
-    await db.subjects.create_index([("classMapId", 1), ("name", 1)], unique=True)
+    await _safe_create_index(db.subjects, "subject_id", unique=True, sparse=True)
+    await _safe_create_index(db.subjects, "map_id", unique=True, sparse=True)
+    await _safe_create_index(db.subjects, "classMapId")
+    await _safe_create_index(db.subjects, "class_id", sparse=True)
+    await _safe_create_index(db.subjects, [("classMapId", 1), ("name", 1)], unique=True, sparse=True)
 
-    await db.topics.create_index("map_id", unique=True)
-    await db.topics.create_index("subjectMapId")
-    await db.topics.create_index([("subjectMapId", 1), ("name", 1)], unique=True)
+    await _safe_create_index(db.classes, "class_id", unique=True, sparse=True)
+    await _safe_create_index(db.classes, "map_id", unique=True, sparse=True)
 
-    await db.concepts.create_index("map_id", unique=True)
-    await db.concepts.create_index("topicMapId")
-    await db.concepts.create_index([("topicMapId", 1), ("name", 1)], unique=True)
+    await _safe_create_index(db.typedocs, "typedoc_id", unique=True, sparse=True)
 
-    await db.documents.create_index("map_id", unique=True)
-    await db.documents.create_index("conceptMapId")
-    await db.documents.create_index("typedocs")
-    await db.documents.create_index("status")
-    await db.documents.create_index("storage.objectKey")
+    await _safe_create_index(db.topics, "topic_id", unique=True, sparse=True)
+    await _safe_create_index(db.topics, "map_id", unique=True, sparse=True)
+    await _safe_create_index(db.topics, "subjectMapId")
+    await _safe_create_index(db.topics, "subject_id", sparse=True)
+    await _safe_create_index(db.topics, [("subjectMapId", 1), ("name", 1)], unique=True, sparse=True)
 
-    await db.users.create_index("map_id", unique=True)
-    await db.users.create_index("email", unique=True)
+    await _safe_create_index(db.concepts, "concept_id", unique=True, sparse=True)
+    await _safe_create_index(db.concepts, "map_id", unique=True, sparse=True)
+    await _safe_create_index(db.concepts, "topicMapId")
+    await _safe_create_index(db.concepts, "topic_id", sparse=True)
+    await _safe_create_index(db.concepts, [("topicMapId", 1), ("name", 1)], unique=True, sparse=True)
 
+    await _safe_create_index(db.documents, "document_id", unique=True, sparse=True)
+    await _safe_create_index(db.documents, "map_id", unique=True, sparse=True)
+    await _safe_create_index(db.documents, "conceptMapId")
+    await _safe_create_index(db.documents, "topic_id", sparse=True)
+    await _safe_create_index(db.documents, "typedocs")
+    await _safe_create_index(db.documents, "status")
+    await _safe_create_index(db.documents, "storage.objectKey")
+
+    await _safe_create_index(db.document_metadata, "document_id", unique=True, sparse=True)
+    await _safe_create_index(db.keywords, "keyword_id", unique=True, sparse=True)
+    await _safe_create_index(db.keywords, "normalized_name", sparse=True)
+    await _safe_create_index(db.document_keywords, [("document_id", 1), ("keyword_id", 1)], unique=True, sparse=True)
+    await _safe_create_index(db.topic_bags, "topic_bag_id", unique=True, sparse=True)
+    await _safe_create_index(db.topic_bags, "topic_id", unique=True, sparse=True)
 
 
 async def ensure_database_ready() -> None:
-    """Đảm bảo MongoDB đã có database, collection và index.
-
-    Hàm này được gọi ở startup và được gọi lại ngay trước luồng upload để đáp ứng
-    yêu cầu: upload lần đầu cũng tự tạo DB + collection nếu trước đó MongoDB rỗng.
-    """
+    """Ensure MongoDB database, collections and indexes exist at startup."""
     await ensure_collections()
     await create_indexes()

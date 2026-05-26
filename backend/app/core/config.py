@@ -10,16 +10,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-# Load .env robustly whether uvicorn is started from project root or backend/.
-# Later files override earlier files; project-root .env has highest priority.
-_ENV_FILES: tuple[str, ...] = tuple(
-    str(path)
-    for path in (
-        BACKEND_DIR / ".env",
-        Path.cwd() / ".env",
-        PROJECT_ROOT / ".env",
-    )
-    if path.exists()
+# Prefer backend/.env because this project is usually started from backend/.
+# Fall back to project-root .env only when backend/.env does not exist.
+# This avoids conflicting GOOGLE_DRIVE_* values when both files are present.
+_ENV_FILES: tuple[str, ...] = (
+    (str(BACKEND_DIR / ".env"),)
+    if (BACKEND_DIR / ".env").exists()
+    else ((str(PROJECT_ROOT / ".env"),) if (PROJECT_ROOT / ".env").exists() else tuple())
 )
 
 
@@ -72,6 +69,10 @@ class Settings(BaseSettings):
     NEO4J_DATABASE: str = "neo4j"
 
     AUTO_SYNC_ENABLED: bool = True
+
+    # TopicBag vector search defaults. Neo4j creates the vector index best-effort at startup.
+    EMBEDDING_DIM: int = 384
+    EMBEDDING_MODEL: str = "manual-keyword-topic-bag"
 
     model_config = SettingsConfigDict(
         env_file=_ENV_FILES,

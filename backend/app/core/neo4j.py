@@ -9,27 +9,20 @@ _driver: AsyncDriver | None = None
 
 
 NEO4J_CONSTRAINTS = (
-    "CREATE CONSTRAINT thing_name_unique IF NOT EXISTS FOR (n:Thing) REQUIRE n.thing_name IS UNIQUE",
-    "CREATE CONSTRAINT class_pg_id_unique IF NOT EXISTS FOR (n:Class) REQUIRE n.pg_id IS UNIQUE",
-    "CREATE CONSTRAINT subject_pg_id_unique IF NOT EXISTS FOR (n:Subject) REQUIRE n.pg_id IS UNIQUE",
-    "CREATE CONSTRAINT topic_pg_id_unique IF NOT EXISTS FOR (n:Topic) REQUIRE n.pg_id IS UNIQUE",
-    "CREATE CONSTRAINT concept_pg_id_unique IF NOT EXISTS FOR (n:Concept) REQUIRE n.pg_id IS UNIQUE",
-    "CREATE CONSTRAINT document_pg_id_unique IF NOT EXISTS FOR (n:Document) REQUIRE n.pg_id IS UNIQUE",
-    "CREATE CONSTRAINT keyword_slug_unique IF NOT EXISTS FOR (n:Keyword) REQUIRE n.keyword_slug IS UNIQUE",
+    "CREATE CONSTRAINT thing_name_unique IF NOT EXISTS FOR (root:Thing) REQUIRE root.thing_name IS UNIQUE",
+    "CREATE CONSTRAINT class_id_unique IF NOT EXISTS FOR (c:Class) REQUIRE c.class_id IS UNIQUE",
+    "CREATE CONSTRAINT subject_id_unique IF NOT EXISTS FOR (s:Subject) REQUIRE s.subject_id IS UNIQUE",
+    "CREATE CONSTRAINT topic_id_unique IF NOT EXISTS FOR (t:Topic) REQUIRE t.topic_id IS UNIQUE",
+    "CREATE CONSTRAINT concept_id_unique IF NOT EXISTS FOR (c:Concept) REQUIRE c.concept_id IS UNIQUE",
+    "CREATE CONSTRAINT document_id_unique IF NOT EXISTS FOR (d:Document) REQUIRE d.document_id IS UNIQUE",
+    "CREATE CONSTRAINT keyword_id_unique IF NOT EXISTS FOR (k:Keyword) REQUIRE k.keyword_id IS UNIQUE",
+    "CREATE CONSTRAINT topic_bag_id_unique IF NOT EXISTS FOR (b:TopicBag) REQUIRE b.topic_bag_id IS UNIQUE",
 )
 
-# Cleanup old graph artifacts from previous designs.
-# Neo4j now stores only PostgreSQL pg_id + display fields.
-# MongoDB ObjectId remains in PostgreSQL.mongo_id, not in Neo4j.
-# Document.keysearch property is disabled; Keyword node graph is kept.
 NEO4J_CLEANUP_QUERIES = (
-    "MATCH (:Document)-[r:COVERS_CONCEPT]->(:Concept) DELETE r",
-    "MATCH (:Document)-[r:BELONGS_TO_TOPIC]->(:Topic) DELETE r",
+    # Remove older design properties while preserving nodes/relationships that can be merged later.
     "MATCH (n) REMOVE n.mongo_id",
-    "MATCH (d:Document) REMOVE d.keysearch",
 )
-
-NEO4J_DROP_SCHEMA_QUERIES: tuple[str, ...] = ()
 
 
 def get_neo4j_driver() -> AsyncDriver:
@@ -68,7 +61,31 @@ async def _try_create_database() -> None:
                 return
             await session.run(f"CREATE DATABASE `{settings.NEO4J_DATABASE}` IF NOT EXISTS")
     except (ClientError, Neo4jError):
-        # Community edition or insufficient privilege. The default database can still be used.
+        return
+
+
+async def _try_create_topic_bag_vector_index() -> None:
+    driver = get_neo4j_driver()
+    try:
+        async with driver.session(database=settings.NEO4J_DATABASE) as session:
+            await session.run("DROP INDEX search_bag_embedding_idx IF EXISTS")
+            await session.run(
+                """
+                CREATE VECTOR INDEX topic_bag_embedding_idx
+                IF NOT EXISTS
+                FOR (bag:TopicBag)
+                ON (bag.embedding)
+                OPTIONS {
+                  indexConfig: {
+                    `vector.dimensions`: $dim,
+                    `vector.similarity_function`: 'cosine'
+                  }
+                }
+                """,
+                dim=settings.EMBEDDING_DIM,
+            )
+    except (ClientError, Neo4jError):
+        # Older Neo4j versions may not support vector indexes; keyword/topic search still works.
         return
 
 
@@ -77,16 +94,26 @@ async def ensure_neo4j_ready() -> None:
     driver = get_neo4j_driver()
     async with driver.session(database=settings.NEO4J_DATABASE) as session:
         for query in NEO4J_CONSTRAINTS:
-            await session.run(query)
-        for query in NEO4J_DROP_SCHEMA_QUERIES:
             try:
                 await session.run(query)
             except (ClientError, Neo4jError):
-                # Older Neo4j versions or missing privileges can skip schema cleanup.
                 pass
         for query in NEO4J_CLEANUP_QUERIES:
-            await session.run(query)
-        await session.run("MERGE (:Thing {thing_name: 'STEM'})")
+            try:
+                await session.run(query)
+            except (ClientError, Neo4jError):
+                pass
+
+        # Root ontology node. All Class nodes are attached below this node by HAS_CLASS.
+        await session.run(
+            """
+            MERGE (root:Thing {thing_name: 'STEM'})
+            SET root.name = 'STEM',
+                root.description = 'Root node of STEM learning knowledge graph'
+            """
+        )
+
+    await _try_create_topic_bag_vector_index()
 
 
 async def neo4j_health() -> dict[str, Any]:
